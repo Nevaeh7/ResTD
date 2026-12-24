@@ -8,7 +8,7 @@ from pathlib import Path
 import numpy as np
 import torch
 from tqdm import tqdm
-from transformers import AutoConfig, AutoTokenizer, T5Tokenizer, LogitsProcessorList
+from transformers import AutoConfig, AutoTokenizer, LogitsProcessorList
 from .common import config_for, sha256, write_json
 from .data import Catalog, evaluation_queries, relevance_targets
 from .modeling import ResTDT5, ResTDMT5, RetrievalT5, RetrievalMT5
@@ -43,11 +43,16 @@ def metrics(predictions, targets):
 
 
 def load_model(checkpoint, catalog, adapter=None):
+    ckpt_path = Path(checkpoint)
+    cfg_file = ckpt_path / "config.json"
+    raw_cfg = json.loads(cfg_file.read_text(encoding="utf-8")) if cfg_file.is_file() else {}
     config = AutoConfig.from_pretrained(checkpoint)
+    if "tie_word_embeddings" in raw_cfg:
+        config.tie_word_embeddings = bool(raw_cfg["tie_word_embeddings"])
     is_residual = bool(getattr(config, "restd_enabled", False))
     if config.model_type == "t5":
         cls = ResTDT5 if is_residual else RetrievalT5
-        tokenizer = T5Tokenizer.from_pretrained(checkpoint, model_max_length=512)
+        tokenizer = AutoTokenizer.from_pretrained(checkpoint, model_max_length=512)
     elif config.model_type == "mt5":
         cls = ResTDMT5 if is_residual else RetrievalMT5
         tokenizer = AutoTokenizer.from_pretrained(checkpoint, model_max_length=512)
@@ -64,6 +69,7 @@ def load_model(checkpoint, catalog, adapter=None):
         raise ValueError("Checkpoint belongs to a different catalog")
     model, info = cls.from_pretrained(
         checkpoint,
+        config=config,
         latent_token_length=catalog.latent_steps,
         num_categories_list=catalog.category_sizes,
         output_loading_info=True,
