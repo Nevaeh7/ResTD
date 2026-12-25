@@ -51,6 +51,12 @@ computes `--grad-accum` to preserve the exact effective global batch size (`1024
 `512` for ES/JP). To adjust per-GPU batch size on smaller GPUs, pass `--batch-size 128`
 (or `64`); gradient accumulation scales automatically.
 
+For step 1, `esci.json.zst` is originally distributed by [shuttie/esci-s](https://github.com/shuttie/esci-s).
+If the upstream S3 download link is unavailable, download `esci.json.zst` from our
+[Google Drive mirror](https://drive.google.com/file/d/1v5gqQkec-LhF89rj5Tg6ZNKqqm50gHY9/view?usp=drivesdk)
+and pass it via `bash scripts/01_prepare_data.sh --esci-s-json-zst /path/to/esci.json.zst`
+(or place it at `raw/esci.json.zst`).
+
 If you have a verified pre-built artifact bundle, install data and tokenization caches directly:
 
 ```bash

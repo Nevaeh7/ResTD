@@ -15,6 +15,7 @@ import json
 import math
 import os
 import random
+import re
 import time
 from collections import Counter, defaultdict
 from pathlib import Path
@@ -295,6 +296,10 @@ def build_esci_train_val_enriched(
     fn_mask_mode: str = "all_pos",
     max_sib_mask: int = 36,
     max_neg_cats: int = 16,
+    mined_hn_file: str = "",
+    mined_hn_same_max: int = 12,
+    mined_hn_diff_max: int = 8,
+    mined_hn_cat_max: int = 6,
 ):
     """Build enriched ESCI training rows with FNF sibling masks + official in-split I hard negatives."""
     droot = bundle["droot"]
@@ -317,17 +322,26 @@ def build_esci_train_val_enriched(
     train_rows: list[dict[str, Any]] = []
     val_queries: list[dict[str, Any]] = []
 
+    mined_by_q: dict[str, dict[str, Any]] = {}
+    if mined_hn_file:
+        m_blob = torch.load(mined_hn_file, map_location="cpu", weights_only=False)
+        mined_by_q = m_blob.get("by_query", {})
+
     q_same_cat_negs: list[list[tuple[int, int, int, int]]] = []
     q_diff_cat_negs: list[list[tuple[int, int, int, int]]] = []
     q_neg_leaf_cats: list[list[int]] = []
+    q_lower_grade_sids: list[list[tuple[int, int, int, int]]] = []
 
     stats = {
         "train_queries": 0,
         "q_with_sid_hn": 0,
         "q_with_same_cat_hn": 0,
         "q_with_diff_cat_hn": 0,
+        "q_with_neg_cat_hn": 0,
+        "q_with_grade_pref": 0,
         "total_same_cat_hn": 0,
         "total_diff_cat_hn": 0,
+        "mined_queries_matched": 0,
     }
 
     for query, docs in train_raw.items():
@@ -405,6 +419,42 @@ def build_esci_train_val_enriched(
                 if len(neg_lc_set) < max_neg_cats:
                     neg_lc_set.append(leaf_c)
 
+        # Optionally merge train-query self-mined catalog hard negatives (strictly excluding positives).
+        if mined_by_q:
+            m_rec = mined_by_q.get(query)
+            if m_rec:
+                stats["mined_queries_matched"] += 1
+                pos_codes_set = {codes for _, codes, _, _, _ in rel_items}
+                for codes in m_rec.get("same", [])[:mined_hn_same_max]:
+                    c_t = tuple(int(x) for x in codes)
+                    if c_t not in pos_codes_set and c_t not in seen_neg_codes:
+                        seen_neg_codes.add(c_t)
+                        same_negs.append(c_t)
+                for codes in m_rec.get("diff", [])[:mined_hn_diff_max]:
+                    c_t = tuple(int(x) for x in codes)
+                    if c_t not in pos_codes_set and c_t not in seen_neg_codes:
+                        seen_neg_codes.add(c_t)
+                        diff_negs.append(c_t)
+                for lc in m_rec.get("neg_cats", [])[:mined_hn_cat_max]:
+                    lci = int(lc)
+                    if lci >= 0 and lci not in pos_leaf_set and lci not in neg_lc_set:
+                        if len(neg_lc_set) < max_neg_cats:
+                            neg_lc_set.append(lci)
+
+        # Per-query lower-grade (S/C, rel_grade < 3) positive SIDs for gentle E > S/C preference.
+        has_exact = any(gr == 3 for _, _, _, _, gr in rel_items)
+        low_sids: list[tuple[int, int, int, int]] = []
+        if has_exact:
+            seen_low: set[tuple[int, int, int, int]] = set()
+            exact_codes = {codes for _, codes, _, _, gr in rel_items if gr == 3}
+            for _, codes, _, _, gr in rel_items:
+                if gr < 3 and codes not in exact_codes and codes not in seen_low:
+                    seen_low.add(codes)
+                    low_sids.append(codes)
+        q_lower_grade_sids.append(low_sids)
+        if low_sids:
+            stats["q_with_grade_pref"] += 1
+
         q_same_cat_negs.append(same_negs)
         q_diff_cat_negs.append(diff_negs)
         q_neg_leaf_cats.append(neg_lc_set)
@@ -416,6 +466,8 @@ def build_esci_train_val_enriched(
         if diff_negs:
             stats["q_with_diff_cat_hn"] += 1
             stats["total_diff_cat_hn"] += len(diff_negs)
+        if neg_lc_set:
+            stats["q_with_neg_cat_hn"] += 1
 
         pref_max_grade: list[dict[tuple[int, ...], dict[int, int]]] = [
             defaultdict(dict) for _ in range(4)
@@ -461,6 +513,7 @@ def build_esci_train_val_enriched(
         "same_cat_negs": q_same_cat_negs,
         "diff_cat_negs": q_diff_cat_negs,
         "neg_leaf_cats": q_neg_leaf_cats,
+        "lower_grade_sids": q_lower_grade_sids,
         "stats": stats,
     }
     return train_rows, val_queries, hn_pools
@@ -484,6 +537,8 @@ class FastESCICalirOptDataset:
         need_fnf: bool = False,
         need_hn_sid: bool = False,
         need_hn_cat: bool = False,
+        need_grade_pref: bool = False,
+        hn_same_cat_prob: float = 0.75,
     ):
         n = len(rows)
         self.n = n
@@ -494,6 +549,8 @@ class FastESCICalirOptDataset:
         self.need_fnf = need_fnf
         self.need_hn_sid = need_hn_sid
         self.need_hn_cat = need_hn_cat
+        self.need_grade_pref = need_grade_pref
+        self.hn_same_cat_prob = float(hn_same_cat_prob)
         self.max_sib_mask = max_sib_mask
 
         unique_q = list({r["query"] for r in rows})
@@ -510,6 +567,7 @@ class FastESCICalirOptDataset:
         grp_labels = np.full((n, 3, max_group), -100, dtype=np.int32)
         item_idx = np.empty((n,), dtype=np.int32)
         q_ids = np.empty((n,), dtype=np.int32)
+        is_exact = np.zeros((n,), dtype=np.bool_)
         sample_w = np.ones((n,), dtype=np.float32)
 
         gw_map = {
@@ -546,6 +604,7 @@ class FastESCICalirOptDataset:
                     grp_labels[i, s, : len(vals)] = vals
             item_idx[i] = r["item_idx"]
             q_ids[i] = r["q_id"]
+            is_exact[i] = int(r["rel_grade"]) == 3
             sample_w[i] = gw_map.get(int(r["rel_grade"]), 1.0)
             if sib_codes_arr is not None:
                 for d in range(4):
@@ -564,6 +623,7 @@ class FastESCICalirOptDataset:
         self.grp_labels = torch.from_numpy(grp_labels).to(torch.int32)
         self.item_idx = torch.from_numpy(item_idx).to(torch.int32)
         self.q_ids = torch.from_numpy(q_ids).to(torch.int32)
+        self.is_exact = torch.from_numpy(is_exact)
         self.sample_w = torch.from_numpy(sample_w).to(torch.float32)
         self.sib_codes = (
             torch.from_numpy(sib_codes_arr).to(torch.int16)
@@ -610,6 +670,23 @@ class FastESCICalirOptDataset:
         else:
             self.q_neg_leaf_cats = None
 
+        if need_grade_pref and "lower_grade_sids" in hn_pools:
+            low_list = hn_pools["lower_grade_sids"]
+            gp_off = np.zeros(n_q, dtype=np.int32)
+            gp_cnt = np.zeros(n_q, dtype=np.int32)
+            gp_flat: list[tuple[int, int, int, int]] = []
+            for qi in range(n_q):
+                gp_off[qi] = len(gp_flat)
+                gp_cnt[qi] = len(low_list[qi])
+                gp_flat.extend(low_list[qi])
+            if not gp_flat:
+                gp_flat = [(0, 0, 0, 0)]
+            self.gp_off = torch.from_numpy(gp_off)
+            self.gp_cnt = torch.from_numpy(gp_cnt)
+            self.gp_pool = torch.tensor(gp_flat, dtype=torch.int16)
+        else:
+            self.gp_off = None
+
         self._on_gpu = False
 
     def to_device(self, device: torch.device) -> None:
@@ -620,6 +697,7 @@ class FastESCICalirOptDataset:
         self.grp_labels = self.grp_labels.to(device)
         self.item_idx = self.item_idx.to(device)
         self.q_ids = self.q_ids.to(device)
+        self.is_exact = self.is_exact.to(device)
         self.sample_w = self.sample_w.to(device)
         if self.sib_codes is not None:
             self.sib_codes = self.sib_codes.to(device)
@@ -632,6 +710,10 @@ class FastESCICalirOptDataset:
             self.hn_diff_pool = self.hn_diff_pool.to(device)
         if self.q_neg_leaf_cats is not None:
             self.q_neg_leaf_cats = self.q_neg_leaf_cats.to(device)
+        if self.gp_off is not None:
+            self.gp_off = self.gp_off.to(device)
+            self.gp_cnt = self.gp_cnt.to(device)
+            self.gp_pool = self.gp_pool.to(device)
         self._on_gpu = True
 
     def sample_hn_sids(
@@ -687,7 +769,11 @@ class FastESCICalirOptDataset:
             else None
         )
         q_b = self.q_ids.index_select(0, idx_d).to(device, non_blocking=True).long()
-        neg_sid = self.sample_hn_sids(q_b) if self.hn_same_off is not None else None
+        neg_sid = (
+            self.sample_hn_sids(q_b, same_cat_prob=self.hn_same_cat_prob)
+            if self.hn_same_off is not None
+            else None
+        )
         neg_cat = (
             self.q_neg_leaf_cats.index_select(0, q_b)
             .to(device, non_blocking=True)
@@ -695,11 +781,32 @@ class FastESCICalirOptDataset:
             if self.q_neg_leaf_cats is not None
             else None
         )
-        return inp, attn, lbl, scodes, cat, grp, iid, sw, sib, neg_sid, neg_cat
+        gp_sid = None
+        if self.gp_off is not None:
+            ex_b = self.is_exact.index_select(0, idx_d).to(device, non_blocking=True)
+            gc = self.gp_cnt.index_select(0, q_b)
+            ok = ex_b & (gc > 0)
+            u_g = torch.floor(
+                torch.rand(q_b.shape[0], device=device) * gc.clamp_min(1).float()
+            ).long()
+            idx_g = self.gp_off.index_select(0, q_b).long() + u_g
+            codes_g = self.gp_pool.index_select(
+                0, idx_g.clamp_max(self.gp_pool.shape[0] - 1)
+            ).long()
+            gp_sid = torch.where(ok.unsqueeze(1), codes_g, torch.full_like(codes_g, -1))
+        return inp, attn, lbl, scodes, cat, grp, iid, sw, sib, neg_sid, neg_cat, gp_sid
 
 
 class FastCatalogIndexPool:
-    """GPU-resident catalog (esci_{locale}.item.json) with 4 multi-view item phrases and disk cache."""
+    """GPU-resident catalog (esci_{locale}.item.json) with multi-view item phrases and disk cache.
+
+    view_mode="v1": original 4-view whole-word cache.
+    view_mode="lower6": 6-view lowercased, punctuation-normalized, short-query + bullet-attribute cache
+      aligning catalog text with predominantly lowercase user queries on case-sensitive tokenizers.
+    """
+
+    _PUNCT_RE = re.compile(r"[,|()\[\];\{\}\u00ae\u2122\u2022\u00b7\u2013\u2014:\"!?*~`]+")
+    _WS_RE = re.compile(r"\s+")
 
     def __init__(
         self,
@@ -711,6 +818,7 @@ class FastCatalogIndexPool:
         max_group: int = 32,
         latent_token_length: int = 3,
         cache_dir: Path | None = None,
+        view_mode: str = "v1",
     ):
         droot = bundle["droot"]
         ds = bundle["dataset"]
@@ -720,12 +828,21 @@ class FastCatalogIndexPool:
         self.eos_id = tokenizer.eos_token_id if tokenizer.eos_token_id is not None else 1
         self.max_item_tokens = int(max_item_tokens)
         self.max_group = int(max_group)
+        self.view_mode = str(view_mode)
 
         if cache_dir is None:
             cache_dir = droot / "cache"
         cache_dir.mkdir(parents=True, exist_ok=True)
         sid_tag = bundle["contract"]["sid_sha256"][:12]
-        cache_path = cache_dir / f"catalog_4view_{ds}_L{self.max_item_tokens}_{sid_tag}.pt"
+        if self.view_mode == "lower6":
+            cache_path = (
+                cache_dir
+                / f"catalog_6view_lower_{ds}_L{self.max_item_tokens}_{sid_tag}.pt"
+            )
+        else:
+            cache_path = (
+                cache_dir / f"catalog_4view_{ds}_L{self.max_item_tokens}_{sid_tag}.pt"
+            )
 
         if cache_path.exists():
             blob = torch.load(cache_path, map_location="cpu", weights_only=True)
@@ -733,6 +850,7 @@ class FastCatalogIndexPool:
             self.valid_cat_cnt = int(blob["valid_cat_cnt"])
             self.view_ids = blob["view_ids"]
             self.view_lens = blob["view_lens"]
+            self.num_views = int(self.view_ids.shape[1])
             self.labels = blob["labels"]
             self.sid_codes = blob["sid_codes"]
             self.cat_labels = blob["cat_labels"]
@@ -758,69 +876,160 @@ class FastCatalogIndexPool:
             s = str(val).strip()
             return "" if s.lower() in ("none", "null", "nan") else s
 
-        views_txt: list[list[str]] = [[], [], [], []]
+        n_views = 6 if self.view_mode == "lower6" else 4
+        views_txt: list[list[str]] = [[] for _ in range(n_views)]
         rng = np.random.default_rng(42)
+
+        def _norm_q(s: str) -> str:
+            s = s.lower()
+            s = self._PUNCT_RE.sub(" ", s)
+            s = s.replace("/", " ").replace(" - ", " ")
+            return self._WS_RE.sub(" ", s).strip()
 
         for i, k in enumerate(item_keys):
             obj = raw_items[k]
             title = _clean(obj.get("product_title"))
             brand = _clean(obj.get("product_brand"))
             color = _clean(obj.get("product_color"))
-            parts = []
-            if brand and brand.lower() not in title.lower():
-                parts.append(brand)
-            if title:
-                parts.append(title)
-            if color and color.lower() not in title.lower():
-                parts.append(color)
-            full_txt = " ".join(parts).strip() or title or "product"
-            words = full_txt.split()
-            nw = len(words)
 
-            # View 0: Full clean title (with brand + color)
-            v0 = "<retrieval>" + full_txt
+            if self.view_mode == "lower6":
+                t_lo = _norm_q(title)
+                b_lo = _norm_q(brand)
+                c_lo = _norm_q(color)
+                parts = []
+                if b_lo and b_lo not in t_lo:
+                    parts.append(b_lo)
+                if t_lo:
+                    parts.append(t_lo)
+                if c_lo and c_lo not in t_lo:
+                    parts.append(c_lo)
+                full_txt = " ".join(parts).strip() or t_lo or "product"
+                words = full_txt.split()
+                nw = len(words)
 
-            # View 1: Lead product phrase (brand + first 4..8 whole words)
-            if nw >= 6:
-                k1 = int(rng.integers(4, min(9, nw + 1)))
-                v1 = "<retrieval>" + " ".join(words[:k1])
-            else:
-                v1 = v0
+                b_toks = set(b_lo.split()) if b_lo else set()
+                t_words = t_lo.split() if t_lo else words
+                nb_words = [w for w in t_words if w not in b_toks]
+                if len(nb_words) < 2:
+                    nb_words = t_words
+                nnb = len(nb_words)
 
-            # View 2: Query-style contiguous whole-word middle/tail phrase (3..7 words, optionally + color)
-            if nw >= 5:
-                k2 = int(rng.integers(3, min(8, nw)))
-                s2 = int(rng.integers(1, max(2, nw - k2 + 1)))
-                v2_str = " ".join(words[s2 : s2 + k2])
-                if color and color.lower() not in v2_str.lower() and rng.random() < 0.5:
-                    v2_str = v2_str + " " + color
-                v2 = "<retrieval>" + v2_str
-            elif len(full_txt) >= 16:
-                half = len(full_txt) // 2
-                v2 = "<retrieval>" + full_txt[: max(8, half)]
-            else:
-                v2 = v0
+                v0 = "<retrieval>" + full_txt
+                if nw >= 4:
+                    k1 = int(rng.integers(3, min(7, nw + 1)))
+                    v1 = "<retrieval>" + " ".join(words[:k1])
+                else:
+                    v1 = v0
 
-            # View 3: Brand/lead 2 words + compact whole-word subset
-            if nw >= 6:
-                lead = words[:2]
-                rest = words[2:]
-                take = min(len(rest), int(rng.integers(2, 6)))
-                pick_idx = sorted(
-                    rng.choice(len(rest), size=take, replace=False).tolist()
+                if nnb >= 3:
+                    k2 = int(rng.integers(2, min(7, nnb + 1)))
+                    s2 = int(rng.integers(0, max(1, nnb - k2 + 1)))
+                    v2_str = " ".join(nb_words[s2 : s2 + k2])
+                    if c_lo and c_lo not in v2_str and rng.random() < 0.4:
+                        v2_str = v2_str + " " + c_lo
+                    v2 = "<retrieval>" + v2_str
+                else:
+                    v2 = v0
+
+                if nw >= 5:
+                    n_lead = int(rng.integers(1, 3))
+                    lead = words[:n_lead]
+                    rest = words[n_lead:]
+                    take = min(len(rest), int(rng.integers(2, 5)))
+                    pick_idx = sorted(
+                        rng.choice(len(rest), size=take, replace=False).tolist()
+                    )
+                    v3 = "<retrieval>" + " ".join(lead + [rest[j] for j in pick_idx])
+                else:
+                    v3 = v1
+
+                if nnb >= 3:
+                    k4 = int(rng.integers(2, min(5, nnb + 1)))
+                    s4_lo = max(0, (nnb - k4) // 2)
+                    s4 = int(rng.integers(s4_lo, max(s4_lo + 1, nnb - k4 + 1)))
+                    v4 = "<retrieval>" + " ".join(nb_words[s4 : s4 + k4])
+                else:
+                    v4 = v2
+
+                bullet_raw = _clean(obj.get("product_bullet_point")) or _clean(
+                    obj.get("product_description")
                 )
-                v3_words = lead + [rest[j] for j in pick_idx]
-                v3 = "<retrieval>" + " ".join(v3_words)
-            elif len(full_txt) >= 16:
-                half = len(full_txt) // 2
-                v3 = "<retrieval>" + full_txt[half:]
-            else:
-                v3 = v0
+                b_attr = _norm_q(bullet_raw[:240]) if bullet_raw else ""
+                b_words = b_attr.split()
+                if len(b_words) >= 4:
+                    head_core = nb_words[: min(3, nnb)]
+                    kb = int(rng.integers(3, min(7, len(b_words) + 1)))
+                    sb = int(rng.integers(0, max(1, min(20, len(b_words) - kb + 1))))
+                    v5 = "<retrieval>" + " ".join(head_core + b_words[sb : sb + kb])
+                else:
+                    v5 = v3
 
-            views_txt[0].append(v0)
-            views_txt[1].append(v1)
-            views_txt[2].append(v2)
-            views_txt[3].append(v3)
+                views_txt[0].append(v0)
+                views_txt[1].append(v1)
+                views_txt[2].append(v2)
+                views_txt[3].append(v3)
+                views_txt[4].append(v4)
+                views_txt[5].append(v5)
+            else:
+                parts = []
+                if brand and brand.lower() not in title.lower():
+                    parts.append(brand)
+                if title:
+                    parts.append(title)
+                if color and color.lower() not in title.lower():
+                    parts.append(color)
+                full_txt = " ".join(parts).strip() or title or "product"
+                words = full_txt.split()
+                nw = len(words)
+
+                # View 0: Full clean title (with brand + color)
+                v0 = "<retrieval>" + full_txt
+
+                # View 1: Lead product phrase (brand + first 4..8 whole words)
+                if nw >= 6:
+                    k1 = int(rng.integers(4, min(9, nw + 1)))
+                    v1 = "<retrieval>" + " ".join(words[:k1])
+                else:
+                    v1 = v0
+
+                # View 2: Query-style contiguous whole-word middle/tail phrase (3..7 words, optionally + color)
+                if nw >= 5:
+                    k2 = int(rng.integers(3, min(8, nw)))
+                    s2 = int(rng.integers(1, max(2, nw - k2 + 1)))
+                    v2_str = " ".join(words[s2 : s2 + k2])
+                    if (
+                        color
+                        and color.lower() not in v2_str.lower()
+                        and rng.random() < 0.5
+                    ):
+                        v2_str = v2_str + " " + color
+                    v2 = "<retrieval>" + v2_str
+                elif len(full_txt) >= 16:
+                    half = len(full_txt) // 2
+                    v2 = "<retrieval>" + full_txt[: max(8, half)]
+                else:
+                    v2 = v0
+
+                # View 3: Brand/lead 2 words + compact whole-word subset
+                if nw >= 6:
+                    lead = words[:2]
+                    rest = words[2:]
+                    take = min(len(rest), int(rng.integers(2, 6)))
+                    pick_idx = sorted(
+                        rng.choice(len(rest), size=take, replace=False).tolist()
+                    )
+                    v3_words = lead + [rest[j] for j in pick_idx]
+                    v3 = "<retrieval>" + " ".join(v3_words)
+                elif len(full_txt) >= 16:
+                    half = len(full_txt) // 2
+                    v3 = "<retrieval>" + full_txt[half:]
+                else:
+                    v3 = v0
+
+                views_txt[0].append(v0)
+                views_txt[1].append(v1)
+                views_txt[2].append(v2)
+                views_txt[3].append(v3)
 
             idx_i = int(k)
             item_idx_arr[i] = idx_i
@@ -839,10 +1048,13 @@ class FastCatalogIndexPool:
                 for s in range(latent_token_length):
                     cat_labels[i, s] = int(cate[s])
 
-        view_ids = np.full((n, 4, self.max_item_tokens), self.pad_id, dtype=np.int32)
-        view_lens = np.ones((n, 4), dtype=np.int16)
+        view_ids = np.full(
+            (n, n_views, self.max_item_tokens), self.pad_id, dtype=np.int32
+        )
+        view_lens = np.ones((n, n_views), dtype=np.int16)
+        self.num_views = n_views
         bs_tok = 8192
-        for v in range(4):
+        for v in range(n_views):
             txts = views_txt[v]
             for s in range(0, n, bs_tok):
                 enc = tokenizer(
@@ -896,7 +1108,8 @@ class FastCatalogIndexPool:
         two_views: bool = False,
     ):
         idx = torch.randint(0, self.n, (batch_size,), device=device)
-        v1 = torch.randint(0, 4, (batch_size,), device=device)
+        nv = self.num_views
+        v1 = torch.randint(0, nv, (batch_size,), device=device)
         rows_ar = torch.arange(batch_size, device=device)
         sub_v = self.view_ids.index_select(0, idx)
         sub_l = self.view_lens.index_select(0, idx)
@@ -910,7 +1123,7 @@ class FastCatalogIndexPool:
 
         inp2, attn2 = None, None
         if two_views:
-            v2 = (v1 + torch.randint(1, 4, (batch_size,), device=device)) % 4
+            v2 = (v1 + torch.randint(1, nv, (batch_size,), device=device)) % nv
             raw2 = sub_v[rows_ar, v2]
             max_l2 = min(
                 self.max_item_tokens,
@@ -1095,6 +1308,9 @@ class CaLIROptResTDWrapper(nn.Module):
         hard_neg_margin: float = 0.25,
         hard_neg_cat_weight: float = 0.0,
         hard_neg_cat_margin: float = 1.0,
+        grade_pref_weight: float = 0.0,
+        grade_pref_beta: float = 1.5,
+        grade_pref_margin: float = 0.15,
         sid_vocab_table: np.ndarray,
         use_chunked_ce: bool = True,
         ce_chunk_size: int = 512,
@@ -1119,6 +1335,9 @@ class CaLIROptResTDWrapper(nn.Module):
         self.hard_neg_margin = float(hard_neg_margin)
         self.hard_neg_cat_weight = float(hard_neg_cat_weight)
         self.hard_neg_cat_margin = float(hard_neg_cat_margin)
+        self.grade_pref_weight = float(grade_pref_weight)
+        self.grade_pref_beta = float(grade_pref_beta)
+        self.grade_pref_margin = float(grade_pref_margin)
         self.register_buffer(
             "sid_vocab_gpu", torch.from_numpy(sid_vocab_table).long(), persistent=False
         )
@@ -1155,6 +1374,7 @@ class CaLIROptResTDWrapper(nn.Module):
         sib_codes: torch.Tensor | None = None,
         neg_sid_codes: torch.Tensor | None = None,
         neg_leaf_cats: torch.Tensor | None = None,
+        gp_sid_codes: torch.Tensor | None = None,
         hn_scale: float = 0.0,
         compute_full_lm: bool = True,
         lm_slice_b: int = 0,
@@ -1169,6 +1389,7 @@ class CaLIROptResTDWrapper(nn.Module):
             contra_loss = input_ids.new_zeros((), dtype=torch.float32)
             hn_sid_loss = input_ids.new_zeros((), dtype=torch.float32)
             hn_cat_loss = input_ids.new_zeros((), dtype=torch.float32)
+            gp_loss = input_ids.new_zeros((), dtype=torch.float32)
             hn_acc = input_ids.new_zeros((), dtype=torch.float32)
             hn_gap = input_ids.new_zeros((), dtype=torch.float32)
 
@@ -1195,25 +1416,51 @@ class CaLIROptResTDWrapper(nn.Module):
                 cur_embeds = last_h
             first_sid_h = cur_embeds  # [B_all, 1, D]
 
-            # Slice a fresh cache for the negative pass before rem_out updates past_key_values in place.
-            pkv_neg = None
-            hn_idx = None
+            # Slice a fresh cache for hard-negative + E>S/C preference scoring before rem_out mutates pkv.
+            pkv_pair = None
+            pair_idx = None
+            pair_codes = None
+            n_hn_rows = 0
+            n_gp_rows = 0
+            n_hn_scope = hn_slice_b if hn_slice_b > 0 else input_ids.shape[0]
+            hn_idx_t = None
             neg_codes_sub = None
-            do_hn_sid = (
+            if (
                 self.training
                 and self.hard_neg_weight > 0.0
                 and hn_scale > 0.0
                 and neg_sid_codes is not None
-            )
-            if do_hn_sid:
-                n_hn_scope = hn_slice_b if hn_slice_b > 0 else input_ids.shape[0]
+            ):
                 valid_hn = neg_sid_codes[:n_hn_scope, 0].ge(0)
                 if valid_hn.any():
-                    hn_idx = valid_hn.nonzero(as_tuple=True)[0]
-                    neg_codes_sub = neg_sid_codes[:n_hn_scope].index_select(
-                        0, hn_idx
-                    )  # [B_hn, 4]
-                    pkv_neg = _slice_encoder_decoder_cache(pkv, hn_idx)
+                    hn_idx_t = valid_hn.nonzero(as_tuple=True)[0]
+                    neg_codes_sub = neg_sid_codes[:n_hn_scope].index_select(0, hn_idx_t)
+                    n_hn_rows = int(hn_idx_t.shape[0])
+            gp_idx_t = None
+            gp_codes_sub = None
+            if (
+                self.training
+                and self.grade_pref_weight > 0.0
+                and hn_scale > 0.0
+                and gp_sid_codes is not None
+            ):
+                valid_gp = gp_sid_codes[:n_hn_scope, 0].ge(0)
+                if valid_gp.any():
+                    gp_idx_t = valid_gp.nonzero(as_tuple=True)[0]
+                    gp_codes_sub = gp_sid_codes[:n_hn_scope].index_select(0, gp_idx_t)
+                    n_gp_rows = int(gp_idx_t.shape[0])
+            if n_hn_rows > 0 and n_gp_rows > 0:
+                pair_idx = torch.cat([hn_idx_t, gp_idx_t], dim=0)
+                pair_codes = torch.cat([neg_codes_sub, gp_codes_sub], dim=0)
+                pkv_pair = _slice_encoder_decoder_cache(pkv, pair_idx)
+            elif n_hn_rows > 0:
+                pair_idx = hn_idx_t
+                pair_codes = neg_codes_sub
+                pkv_pair = _slice_encoder_decoder_cache(pkv, pair_idx)
+            elif n_gp_rows > 0:
+                pair_idx = gp_idx_t
+                pair_codes = gp_codes_sub
+                pkv_pair = _slice_encoder_decoder_cache(pkv, pair_idx)
 
             rem_out = bb.decoder(
                 inputs_embeds=dec_embeds[:, 1:, :],
@@ -1350,50 +1597,57 @@ class CaLIROptResTDWrapper(nn.Module):
 
             scaled_h = sid_hidden * self.tie_scale if self.tie_scale != 1.0 else sid_hidden
 
-            if pkv_neg is not None and hn_idx is not None and neg_codes_sub is not None:
-                neg_tok_012 = torch.stack(
+            if pkv_pair is not None and pair_idx is not None and pair_codes is not None:
+                pair_tok_012 = torch.stack(
                     [
-                        self.sid_vocab_gpu[0][neg_codes_sub[:, 0]],
-                        self.sid_vocab_gpu[1][neg_codes_sub[:, 1]],
-                        self.sid_vocab_gpu[2][neg_codes_sub[:, 2]],
+                        self.sid_vocab_gpu[0][pair_codes[:, 0]],
+                        self.sid_vocab_gpu[1][pair_codes[:, 1]],
+                        self.sid_vocab_gpu[2][pair_codes[:, 2]],
                     ],
                     dim=1,
                 )
-                neg_dec_emb = bb.shared(neg_tok_012)
-                neg_rem = bb.decoder(
-                    inputs_embeds=neg_dec_emb,
-                    past_key_values=pkv_neg,
-                    encoder_hidden_states=enc_h.index_select(0, hn_idx),
-                    encoder_attention_mask=attention_mask.index_select(0, hn_idx),
+                pair_dec_emb = bb.shared(pair_tok_012)
+                pair_rem = bb.decoder(
+                    inputs_embeds=pair_dec_emb,
+                    past_key_values=pkv_pair,
+                    encoder_hidden_states=enc_h.index_select(0, pair_idx),
+                    encoder_attention_mask=attention_mask.index_select(0, pair_idx),
                     use_cache=False,
                     return_dict=True,
                 )
-                neg_sid_h = torch.cat(
-                    [first_sid_h.index_select(0, hn_idx), neg_rem.last_hidden_state],
+                pair_sid_h = torch.cat(
+                    [first_sid_h.index_select(0, pair_idx), pair_rem.last_hidden_state],
                     dim=1,
                 )
                 if self.tie_scale != 1.0:
-                    neg_sid_h = neg_sid_h * self.tie_scale
-                pos_sid_h = scaled_h.index_select(0, hn_idx)[:, :4, :]
-                pos_codes_sub = sid_codes.index_select(0, hn_idx)  # [B_hn, 4]
+                    pair_sid_h = pair_sid_h * self.tie_scale
+                pos_sid_h = scaled_h.index_select(0, pair_idx)[:, :4, :]
+                pos_codes_sub = sid_codes.index_select(0, pair_idx)
 
                 w_lm = bb.lm_head.weight
-                s_pos = pos_sid_h.new_zeros((hn_idx.shape[0],), dtype=torch.float32)
-                s_neg = pos_sid_h.new_zeros((hn_idx.shape[0],), dtype=torch.float32)
+                s_pos = pos_sid_h.new_zeros((pair_idx.shape[0],), dtype=torch.float32)
+                s_alt = pos_sid_h.new_zeros((pair_idx.shape[0],), dtype=torch.float32)
                 for d in range(4):
                     w_d = w_lm.index_select(0, self.sid_vocab_gpu[d]).float()  # [256, D]
                     lp_p = F.log_softmax(F.linear(pos_sid_h[:, d, :].float(), w_d), dim=-1)
-                    lp_n = F.log_softmax(F.linear(neg_sid_h[:, d, :].float(), w_d), dim=-1)
+                    lp_a = F.log_softmax(
+                        F.linear(pair_sid_h[:, d, :].float(), w_d), dim=-1
+                    )
                     s_pos = s_pos + lp_p.gather(1, pos_codes_sub[:, d : d + 1]).squeeze(1)
-                    s_neg = s_neg + lp_n.gather(1, neg_codes_sub[:, d : d + 1]).squeeze(1)
-                s_pos = 0.25 * s_pos
-                s_neg = 0.25 * s_neg
-                diff = s_pos - s_neg
-                hn_sid_loss = -F.logsigmoid(
-                    self.hard_neg_beta * (diff - self.hard_neg_margin)
-                ).mean()
-                hn_acc = (diff > 0).float().mean().detach()
-                hn_gap = diff.mean().detach()
+                    s_alt = s_alt + lp_a.gather(1, pair_codes[:, d : d + 1]).squeeze(1)
+                diff_all = 0.25 * (s_pos - s_alt)
+                if n_hn_rows > 0:
+                    diff_hn = diff_all[:n_hn_rows]
+                    hn_sid_loss = -F.logsigmoid(
+                        self.hard_neg_beta * (diff_hn - self.hard_neg_margin)
+                    ).mean()
+                    hn_acc = (diff_hn > 0).float().mean().detach()
+                    hn_gap = diff_hn.mean().detach()
+                if n_gp_rows > 0:
+                    diff_gp = diff_all[n_hn_rows : n_hn_rows + n_gp_rows]
+                    gp_loss = -F.logsigmoid(
+                        self.grade_pref_beta * (diff_gp - self.grade_pref_margin)
+                    ).mean()
 
             lm_loss = None
             if compute_full_lm:
@@ -1438,6 +1692,7 @@ class CaLIROptResTDWrapper(nn.Module):
             contra_loss,
             hn_sid_loss,
             hn_cat_loss,
+            gp_loss,
             hn_acc,
             hn_gap,
             sid_hidden,
@@ -1462,6 +1717,7 @@ class CaLIROptResTDWrapper(nn.Module):
         sib_codes: torch.Tensor | None = None,
         neg_sid_codes: torch.Tensor | None = None,
         neg_leaf_cats: torch.Tensor | None = None,
+        gp_sid_codes: torch.Tensor | None = None,
         input_ids_v2: torch.Tensor | None = None,
         attention_mask_v2: torch.Tensor | None = None,
     ):
@@ -1505,6 +1761,7 @@ class CaLIROptResTDWrapper(nn.Module):
                 contra_loss,
                 hn_sid_loss,
                 hn_cat_loss,
+                gp_loss,
                 hn_acc,
                 hn_gap,
                 sid_h_2b,
@@ -1521,6 +1778,7 @@ class CaLIROptResTDWrapper(nn.Module):
                 sib_codes=sib2,
                 neg_sid_codes=neg_sid_codes,
                 neg_leaf_cats=neg_leaf_cats,
+                gp_sid_codes=gp_sid_codes,
                 hn_scale=hn_scale,
                 compute_full_lm=True,
                 lm_slice_b=(0 if do_lm2 else B),
@@ -1562,6 +1820,7 @@ class CaLIROptResTDWrapper(nn.Module):
                 contra_loss,
                 hn_sid_loss,
                 hn_cat_loss,
+                gp_loss,
                 hn_acc,
                 hn_gap,
                 sid_hidden,
@@ -1578,6 +1837,7 @@ class CaLIROptResTDWrapper(nn.Module):
                 sib_codes=sib_codes,
                 neg_sid_codes=neg_sid_codes,
                 neg_leaf_cats=neg_leaf_cats,
+                gp_sid_codes=gp_sid_codes,
                 hn_scale=hn_scale,
                 compute_full_lm=True,
             )
@@ -1590,7 +1850,7 @@ class CaLIROptResTDWrapper(nn.Module):
                 attn_b = (
                     attention_mask_v2 if attention_mask_v2 is not None else attention_mask
                 )
-                lm2, cat2, con2, _, _, _, _, sid_h2, scaled_h2, last_cat2 = (
+                lm2, cat2, con2, _, _, _, _, _, sid_h2, scaled_h2, last_cat2 = (
                     self._single_pass(
                         inp_b,
                         attn_b,
@@ -1650,6 +1910,7 @@ class CaLIROptResTDWrapper(nn.Module):
             + rdrop_loss
             + (self.hard_neg_weight * hn_scale) * hn_sid_loss
             + (self.hard_neg_cat_weight * hn_scale) * hn_cat_loss
+            + (self.grade_pref_weight * hn_scale) * gp_loss
         )
 
         w_rt = lm_loss.new_zeros(())
@@ -1675,6 +1936,7 @@ class CaLIROptResTDWrapper(nn.Module):
             w_rt.detach(),
             hn_sid_loss.detach(),
             hn_cat_loss.detach(),
+            gp_loss.detach(),
             hn_acc,
             hn_gap,
         )
@@ -1913,6 +2175,7 @@ def run(args: argparse.Namespace) -> Path:
     need_fnf = args.fn_mask_eta > 0.0
     need_hn_sid = args.hard_neg_weight > 0.0
     need_hn_cat = args.hard_neg_cat_weight > 0.0
+    need_grade_pref = args.grade_pref_weight > 0.0
 
     train_rows, val_queries, hn_pools = build_esci_train_val_enriched(
         bundle,
@@ -1920,6 +2183,10 @@ def run(args: argparse.Namespace) -> Path:
         split_seed=args.split_seed,
         fn_mask_mode=args.fn_mask_mode,
         max_sib_mask=args.max_sib_mask,
+        mined_hn_file=args.mined_hn_file,
+        mined_hn_same_max=args.mined_hn_same_max,
+        mined_hn_diff_max=args.mined_hn_diff_max,
+        mined_hn_cat_max=args.mined_hn_cat_max,
     )
     sample_weights = None
     if args.query_balance_gamma > 0.0:
@@ -1944,6 +2211,8 @@ def run(args: argparse.Namespace) -> Path:
         need_fnf=need_fnf,
         need_hn_sid=need_hn_sid,
         need_hn_cat=need_hn_cat,
+        need_grade_pref=need_grade_pref,
+        hn_same_cat_prob=args.hard_neg_same_cat_prob,
     )
     train_ds.to_device(device)
 
@@ -1951,7 +2220,7 @@ def run(args: argparse.Namespace) -> Path:
     if args.item_index_ratio > 0.0:
         cat_cache_dir = Path(args.catalog_cache_dir) if args.catalog_cache_dir else None
         if is_ddp:
-            # Rank 0 builds the deterministic 4-view cache once; other ranks load after barrier.
+            # Rank 0 builds the deterministic catalog view cache once; other ranks load after barrier.
             if is_main:
                 catalog_pool = FastCatalogIndexPool(
                     bundle,
@@ -1960,6 +2229,7 @@ def run(args: argparse.Namespace) -> Path:
                     max_item_tokens=args.item_max_tokens,
                     max_group=args.max_group,
                     cache_dir=cat_cache_dir,
+                    view_mode=args.catalog_view_mode,
                 )
             dist.barrier()
             if not is_main:
@@ -1970,6 +2240,7 @@ def run(args: argparse.Namespace) -> Path:
                     max_item_tokens=args.item_max_tokens,
                     max_group=args.max_group,
                     cache_dir=cat_cache_dir,
+                    view_mode=args.catalog_view_mode,
                 )
         else:
             catalog_pool = FastCatalogIndexPool(
@@ -1979,6 +2250,7 @@ def run(args: argparse.Namespace) -> Path:
                 max_item_tokens=args.item_max_tokens,
                 max_group=args.max_group,
                 cache_dir=cat_cache_dir,
+                view_mode=args.catalog_view_mode,
             )
         catalog_pool.to_device(device)
 
@@ -2035,6 +2307,9 @@ def run(args: argparse.Namespace) -> Path:
         hard_neg_margin=args.hard_neg_margin,
         hard_neg_cat_weight=args.hard_neg_cat_weight,
         hard_neg_cat_margin=args.hard_neg_cat_margin,
+        grade_pref_weight=args.grade_pref_weight,
+        grade_pref_beta=args.grade_pref_beta,
+        grade_pref_margin=args.grade_pref_margin,
         sid_vocab_table=sid_vocab_table,
         use_chunked_ce=auto_chunked,
         ce_chunk_size=args.ce_chunk_size,
@@ -2277,6 +2552,7 @@ def run(args: argparse.Namespace) -> Path:
         sum_wrt_t = torch.zeros((), device=device, dtype=torch.float32)
         sum_hns_t = torch.zeros((), device=device, dtype=torch.float32)
         sum_hnc_t = torch.zeros((), device=device, dtype=torch.float32)
+        sum_gp_t = torch.zeros((), device=device, dtype=torch.float32)
         sum_hna_t = torch.zeros((), device=device, dtype=torch.float32)
         sum_hng_t = torch.zeros((), device=device, dtype=torch.float32)
         n_micro = 0
@@ -2289,9 +2565,20 @@ def run(args: argparse.Namespace) -> Path:
             b_idx = perm[m_i * b_query : (m_i + 1) * b_query]
             if len(b_idx) < 2:
                 continue
-            inp, attn, lbl, scodes, cat, grp, iid, sw, sib, neg_sid, neg_cat = (
-                train_ds.get_batch(b_idx, device)
-            )
+            (
+                inp,
+                attn,
+                lbl,
+                scodes,
+                cat,
+                grp,
+                iid,
+                sw,
+                sib,
+                neg_sid,
+                neg_cat,
+                gp_sid,
+            ) = train_ds.get_batch(b_idx, device)
             inp_v2, attn_v2 = None, None
 
             if b_item > 0 and catalog_pool is not None:
@@ -2359,6 +2646,16 @@ def run(args: argparse.Namespace) -> Path:
                         ],
                         dim=0,
                     )
+                if gp_sid is not None:
+                    gp_sid = torch.cat(
+                        [
+                            gp_sid,
+                            torch.full(
+                                (b_item, 4), -1, dtype=gp_sid.dtype, device=device
+                            ),
+                        ],
+                        dim=0,
+                    )
 
             tq = (
                 teachers_fp16[iid].float()
@@ -2395,26 +2692,37 @@ def run(args: argparse.Namespace) -> Path:
             use_sw = (grade_w != (1.0, 1.0, 1.0)) or (
                 b_item > 0 and args.item_index_loss_weight != 1.0
             )
-            loss, l_lm, l_cat, l_con, l_rt, l_wrt, l_hns, l_hnc, h_acc, h_gap = (
-                train_mod(
-                    inp,
-                    attn,
-                    lbl,
-                    scodes,
-                    cat,
-                    grp,
-                    tq,
-                    lam,
-                    args.cap,
-                    rdrop_scale=rdrop_s,
-                    hn_scale=hn_s,
-                    sample_weights=(sw if use_sw else None),
-                    sib_codes=sib,
-                    neg_sid_codes=neg_sid,
-                    neg_leaf_cats=neg_cat,
-                    input_ids_v2=inp_v2,
-                    attention_mask_v2=attn_v2,
-                )
+            (
+                loss,
+                l_lm,
+                l_cat,
+                l_con,
+                l_rt,
+                l_wrt,
+                l_hns,
+                l_hnc,
+                l_gp,
+                h_acc,
+                h_gap,
+            ) = train_mod(
+                inp,
+                attn,
+                lbl,
+                scodes,
+                cat,
+                grp,
+                tq,
+                lam,
+                args.cap,
+                rdrop_scale=rdrop_s,
+                hn_scale=hn_s,
+                sample_weights=(sw if use_sw else None),
+                sib_codes=sib,
+                neg_sid_codes=neg_sid,
+                neg_leaf_cats=neg_cat,
+                gp_sid_codes=gp_sid,
+                input_ids_v2=inp_v2,
+                attention_mask_v2=attn_v2,
             )
             (loss / args.grad_accum).backward()
             micro_in_step += 1
@@ -2426,6 +2734,7 @@ def run(args: argparse.Namespace) -> Path:
             sum_wrt_t += l_wrt
             sum_hns_t += l_hns
             sum_hnc_t += l_hnc
+            sum_gp_t += l_gp
             sum_hna_t += h_acc
             sum_hng_t += h_gap
             n_micro += 1
@@ -2475,6 +2784,7 @@ def run(args: argparse.Namespace) -> Path:
                 "wrt": round(float(sum_wrt_t.item()) / nm, 4),
                 "hn_sid": round(float(sum_hns_t.item()) / nm, 4),
                 "hn_cat": round(float(sum_hnc_t.item()) / nm, 4),
+                "gp": round(float(sum_gp_t.item()) / nm, 4),
                 "hn_acc": round(float(sum_hna_t.item()) / nm, 4),
                 "hn_gap": round(float(sum_hng_t.item()) / nm, 4),
                 "item_r": round(cur_item_r, 3),
@@ -2518,9 +2828,9 @@ def run(args: argparse.Namespace) -> Path:
         return ckpt_dir
 
     if not args.skip_evaluation:
-        if args.decoding == "guided":
+        if args.decoding == "guided" or args.eval_backend == "hf":
             from .data import Catalog
-            from .evaluate import evaluate as evaluate_guided
+            from .evaluate import evaluate as evaluate_retrieval
 
             cfg_eval = config_for(args.locale, args.config).get("evaluation", {})
             catalog = Catalog(
@@ -2532,12 +2842,12 @@ def run(args: argparse.Namespace) -> Path:
                 if (args.custom_population or args.eval_queries)
                 else cfg_eval.get("expected_queries")
             )
-            # Release training tensors and optimizer states before guided evaluation loads ckpt_dir.
+            # Release training tensors and optimizer states before evaluation loads ckpt_dir.
             del train_mod, optimizer, schedule, ema, rt_heads, teachers_fp16, catalog_pool, model
             gc.collect()
             if torch.cuda.is_available():
                 torch.cuda.empty_cache()
-            report = evaluate_guided(
+            report = evaluate_retrieval(
                 ckpt_dir,
                 catalog,
                 output / "metrics.json",
@@ -2546,12 +2856,14 @@ def run(args: argparse.Namespace) -> Path:
                 category_width=int(cfg_eval.get("category_width", args.category_width)),
                 limit=args.eval_queries,
                 expected_queries=exp_q,
-                decoding="guided",
+                decoding=args.decoding,
                 relevance=args.relevance,
                 constraint_weight=float(cfg_eval.get("constraint_weight", 2.0)),
                 lexical_weight=float(cfg_eval.get("lexical_weight", 0.25)),
                 max_lexical_features=int(cfg_eval.get("max_lexical_features", 2)),
                 max_lexical_df_ratio=float(cfg_eval.get("max_lexical_df_ratio", 0.02)),
+                backend=args.eval_backend,
+                eval_batch=args.eval_batch,
             )
             summary = {
                 "locale": args.locale,
@@ -2560,7 +2872,8 @@ def run(args: argparse.Namespace) -> Path:
                 "seed": args.seed,
                 "selected": selected_label,
                 "global_step": global_step,
-                "decoding": "guided",
+                "decoding": args.decoding,
+                "eval_backend": report["protocol"]["backend"],
                 "relevance": args.relevance,
                 "queries": report["queries"],
                 "metrics": report["metrics"],
@@ -2734,11 +3047,21 @@ def build_arg_parser(defaults: dict[str, Any] | None = None) -> argparse.Argumen
     p.add_argument("--hard-neg-cat-weight", type=float, default=float(d.get("hard_neg_cat_weight", 0.15)))
     p.add_argument("--hard-neg-cat-margin", type=float, default=float(d.get("hard_neg_cat_margin", 1.0)))
     p.add_argument("--hard-neg-warmup-ratio", type=float, default=float(d.get("hard_neg_warmup_ratio", 0.12)))
+    p.add_argument("--hard-neg-same-cat-prob", type=float, default=float(d.get("hard_neg_same_cat_prob", 0.75)))
+    p.add_argument("--mined-hn-file", type=str, default=str(d.get("mined_hn_file", "")), help="Optional train-split self-mined hard negatives .pt (disabled by default)")
+    p.add_argument("--mined-hn-same-max", type=int, default=int(d.get("mined_hn_same_max", 12)))
+    p.add_argument("--mined-hn-diff-max", type=int, default=int(d.get("mined_hn_diff_max", 8)))
+    p.add_argument("--mined-hn-cat-max", type=int, default=int(d.get("mined_hn_cat_max", 6)))
+    p.add_argument("--grade-pref-weight", type=float, default=float(d.get("grade_pref_weight", 0.0)), help="Gentle in-query E > S/C SimPO preference weight")
+    p.add_argument("--grade-pref-beta", type=float, default=float(d.get("grade_pref_beta", 1.5)))
+    p.add_argument("--grade-pref-margin", type=float, default=float(d.get("grade_pref_margin", 0.15)))
     p.add_argument("--grade-weights", type=str, default=str(d.get("grade_weights", "1.25,0.95,0.65")))
     p.add_argument("--item-index-ratio", type=float, default=float(d.get("item_index_ratio", 0.35)))
     p.add_argument("--item-index-end-ratio", type=float, default=float(d.get("item_index_end_ratio", 0.10)))
     p.add_argument("--item-index-loss-weight", type=float, default=float(d.get("item_index_loss_weight", 1.0)))
     p.add_argument("--item-max-tokens", type=int, default=int(d.get("item_max_tokens", 40)))
+    p.add_argument("--catalog-view-mode", choices=["v1", "lower6"], default=str(d.get("catalog_view_mode", "v1")))
+    p.add_argument("--stage2", action="store_true", help="Overlay optional stage2 refinement defaults from locale config (disabled by default)")
     # ResTD & Schedule
     p.add_argument("--force-tie-embeddings", action=argparse.BooleanOptionalAction, default=bool(d.get("force_tie_embeddings", True)))
     p.add_argument("--head-style", choices=["esci", "paper"], default=d.get("head_style", "esci"))
@@ -2777,6 +3100,7 @@ def build_arg_parser(defaults: dict[str, Any] | None = None) -> argparse.Argumen
     p.add_argument("--length-bucket", action=argparse.BooleanOptionalAction, default=bool(d.get("length_bucket", True)))
     p.add_argument("--bf16-ddp-comm", action=argparse.BooleanOptionalAction, default=bool(d.get("bf16_ddp_comm", True)))
     p.add_argument("--decoding", choices=["guided", "standard"], default=str(d.get("decoding", "guided")))
+    p.add_argument("--eval-backend", choices=["fast", "hf"], default=str(d.get("eval_backend", "fast")))
     p.add_argument("--relevance", choices=["graded", "binary"], default=str(d.get("relevance", "graded")))
     p.add_argument("--eval-queries", type=int, default=0)
     p.add_argument("--skip-evaluation", action="store_true")
@@ -2788,12 +3112,15 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     pre = argparse.ArgumentParser(add_help=False)
     pre.add_argument("--locale", choices=["us", "es", "jp"], default=None)
     pre.add_argument("--config", type=str, default=None)
+    pre.add_argument("--stage2", action="store_true")
     pre_args, _ = pre.parse_known_args(argv)
 
     defaults: dict[str, Any] = {}
     if pre_args.locale is not None:
         cfg = config_for(pre_args.locale, pre_args.config)
         defaults = dict(cfg.get("gr", {}))
+        if pre_args.stage2 and isinstance(cfg.get("stage2"), dict):
+            defaults.update(cfg["stage2"])
         defaults.setdefault("base_model", cfg.get("backbone", ""))
         ev = cfg.get("evaluation", {})
         defaults.setdefault("decoding", ev.get("decoding", "guided"))

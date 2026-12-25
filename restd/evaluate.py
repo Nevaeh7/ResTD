@@ -11,6 +11,12 @@ from tqdm import tqdm
 from transformers import AutoConfig, AutoTokenizer, LogitsProcessorList
 from .common import config_for, sha256, write_json
 from .data import Catalog, evaluation_queries, relevance_targets
+from .esci_data import FastESCICatalogTrie, load_sid_vocab_table
+from .eval_fast_esci import (
+    build_item_to_trie_nodes,
+    evaluate_esci_fast,
+    evaluate_esci_guided_fast,
+)
 from .modeling import ResTDT5, ResTDMT5, RetrievalT5, RetrievalMT5
 from .trie import Trie, prefix_allowed_tokens_fn
 from .constraints import LexicalCatalog
@@ -109,11 +115,20 @@ def evaluate(
     lexical_weight=0.25,
     max_lexical_features=2,
     max_lexical_df_ratio=0.02,
+    backend="fast",
+    eval_batch=64,
+    use_bf16=None,
 ):
     if num_beams < 1 or category_width < 1:
         raise ValueError("Beam and category width must be positive")
+    if backend not in {"fast", "hf"}:
+        raise ValueError(f"Unsupported backend={backend!r}; expected 'fast' or 'hf'")
+    torch_device = torch.device(device)
+    if torch_device.type == "cuda":
+        torch.backends.cuda.matmul.allow_tf32 = True
+        torch.backends.cudnn.allow_tf32 = True
     model, tokenizer = load_model(checkpoint, catalog, adapter)
-    model.to(device).eval()
+    model.to(torch_device).eval()
     queries = evaluation_queries(catalog)
     if expected_queries and len(queries) != expected_queries:
         raise ValueError(
@@ -144,101 +159,192 @@ def evaluate(
             enable_measurements=True,
             enable_negation=False,
         )
-        assignments = build_prefix_assignments(sid_ids)
         if lexical.item_count != len(sid_ids):
             raise ValueError("Item metadata and SID index differ")
-    cache = OrderedDict()
-    valid_sids = {tuple(sid) for sid in catalog.indices.values()}
+
+    use_fast = (
+        backend == "fast"
+        and catalog.levels == 4
+        and catalog.latent_steps == 3
+        and num_beams <= 256
+    )
+    effective_backend = "fast" if use_fast else "hf"
     records = []
-    for query, _ in tqdm(queries, desc="ResTD retrieval"):
-        inputs = tokenizer(
-            "<retrieval>" + query, return_tensors="pt", truncation=True, max_length=512
-        ).to(device)
-        categories = (
-            model.predict_latent_categories(**inputs, top_k=category_width)[-1][0]
-            .cpu()
-            .tolist()
+
+    if use_fast:
+        amp_bf16 = (torch_device.type == "cuda") if use_bf16 is None else bool(use_bf16)
+        index_to_category = {}
+        for product, cpath in catalog.categories.items():
+            sid = "".join(catalog.indices[str(catalog.product_to_index[product])])
+            index_to_category[sid] = cpath
+        bundle_view = {
+            "indices": catalog.indices,
+            "index_to_category": index_to_category,
+        }
+        sid_vocab_table, _ = load_sid_vocab_table(tokenizer, catalog.indices)
+        trie = FastESCICatalogTrie(
+            bundle_view, torch_device, latent_token_length=catalog.latent_steps
         )
-        key = tuple(sorted(set(categories)))
-        if key not in cache:
-            candidates = set()
-            for category in key:
-                for index in catalog.category_items.get(category, []):
-                    candidates.add(
-                        (
-                            model.config.decoder_start_token_id,
-                            *map(int, sid_ids[index]),
-                            tokenizer.eos_token_id,
+        sid_str_to_tuple = {
+            "".join(sid): tuple(sid) for sid in catalog.indices.values()
+        }
+        fast_queries = [
+            {
+                "query": "<retrieval>" + query,
+                "raw_query": query,
+                "pos_binary": {"".join(sid) for sid in targets},
+                "pos_graded": {
+                    "".join(sid): float(g) for sid, g in gains[query].items()
+                },
+            }
+            for query, targets in queries
+        ]
+        if decoding == "guided":
+            assert lexical is not None
+            item_nodes = build_item_to_trie_nodes(bundle_view, trie)
+            res = evaluate_esci_guided_fast(
+                model,
+                tokenizer,
+                fast_queries,
+                trie,
+                sid_vocab_table,
+                lexical,
+                item_nodes,
+                num_beams=num_beams,
+                category_width=category_width,
+                constraint_weights=[float(constraint_weight)],
+                lexical_weight=lexical_weight,
+                eval_batch=max(1, int(eval_batch)),
+                device=torch_device,
+                use_bf16=amp_bf16,
+            )
+            w_key = f"w{float(constraint_weight):.2f}"
+            ranked_lists = res["results"][w_key]["ranked_lists"]
+            cand_counts = res["results"][w_key]["candidate_counts"]
+        else:
+            res = evaluate_esci_fast(
+                model,
+                tokenizer,
+                fast_queries,
+                trie,
+                sid_vocab_table,
+                num_beams=num_beams,
+                category_width=category_width,
+                eval_batch=max(1, int(eval_batch)),
+                device=torch_device,
+                use_bf16=amp_bf16,
+            )
+            ranked_lists = res["ranked_lists"]
+            cand_counts = res["candidate_counts"]
+
+        for (query, _), ranked_strs, cand_cnt in zip(queries, ranked_lists, cand_counts):
+            ranked = [
+                sid_str_to_tuple[s] for s in ranked_strs if s in sid_str_to_tuple
+            ]
+            records.append(
+                {
+                    "query": query,
+                    "predictions": ["".join(sid) for sid in ranked],
+                    "metrics": metrics(ranked, gains[query]),
+                    "candidate_count": int(cand_cnt),
+                }
+            )
+    else:
+        assignments = build_prefix_assignments(sid_ids) if lexical else None
+        cache = OrderedDict()
+        valid_sids = {tuple(sid) for sid in catalog.indices.values()}
+        for query, _ in tqdm(queries, desc="ResTD retrieval"):
+            inputs = tokenizer(
+                "<retrieval>" + query,
+                return_tensors="pt",
+                truncation=True,
+                max_length=512,
+            ).to(torch_device)
+            categories = (
+                model.predict_latent_categories(**inputs, top_k=category_width)[-1][0]
+                .cpu()
+                .tolist()
+            )
+            key = tuple(sorted(set(categories)))
+            if key not in cache:
+                candidates = set()
+                for category in key:
+                    for index in catalog.category_items.get(category, []):
+                        candidates.add(
+                            (
+                                model.config.decoder_start_token_id,
+                                *map(int, sid_ids[index]),
+                                tokenizer.eos_token_id,
+                            )
+                        )
+                if not candidates:
+                    records.append(
+                        {
+                            "query": query,
+                            "predictions": [],
+                            "metrics": metrics([], gains[query]),
+                        }
+                    )
+                    continue
+                cache[key] = (
+                    prefix_allowed_tokens_fn(
+                        Trie([list(sid) for sid in sorted(candidates)])
+                    ),
+                    len(candidates),
+                )
+                if len(cache) > 256:
+                    cache.popitem(last=False)
+            allowed, candidate_count = cache[key]
+            cache.move_to_end(key)
+            processors = LogitsProcessorList()
+            if lexical:
+                constraints = lexical.compile(query)
+                if constraints.count:
+                    item_scores = lexical.item_scores(
+                        constraints, lexical_weight=lexical_weight
+                    )
+                    scores = aggregate_prefix_feasibility(item_scores, assignments)
+                    processors.append(
+                        PrefixScoreLogitsProcessor(
+                            assignments=assignments,
+                            prefix_scores=scores,
+                            allowed_tokens_fn=allowed,
+                            weight=constraint_weight,
+                            decoder_start_token_id=model.config.decoder_start_token_id,
                         )
                     )
-            if not candidates:
-                records.append(
-                    {
-                        "query": query,
-                        "predictions": [],
-                        "metrics": metrics([], gains[query]),
-                    }
-                )
-                continue
-            cache[key] = (
-                prefix_allowed_tokens_fn(
-                    Trie([list(sid) for sid in sorted(candidates)])
-                ),
-                len(candidates),
+            # Keep the configured beam width; filter invalid and duplicate completions below.
+            generated = model.generate(
+                **inputs,
+                max_new_tokens=8,
+                num_beams=num_beams,
+                num_return_sequences=num_beams,
+                prefix_allowed_tokens_fn=allowed,
+                logits_processor=processors,
+                early_stopping=True,
             )
-            if len(cache) > 256:
-                cache.popitem(last=False)
-        allowed, candidate_count = cache[key]
-        cache.move_to_end(key)
-        processors = LogitsProcessorList()
-        if lexical:
-            constraints = lexical.compile(query)
-            if constraints.count:
-                item_scores = lexical.item_scores(
-                    constraints, lexical_weight=lexical_weight
-                )
-                scores = aggregate_prefix_feasibility(item_scores, assignments)
-                processors.append(
-                    PrefixScoreLogitsProcessor(
-                        assignments=assignments,
-                        prefix_scores=scores,
-                        allowed_tokens_fn=allowed,
-                        weight=constraint_weight,
-                        decoder_start_token_id=model.config.decoder_start_token_id,
+            ranked = []
+            for row in generated.tolist():
+                codes = row[1 : 1 + catalog.levels]
+                tokens = tuple(tokenizer.convert_ids_to_tokens(codes))
+                if (
+                    tokens in valid_sids
+                    and tokens not in ranked
+                    and all(
+                        token.startswith("<" + chr(97 + i) + "_")
+                        for i, token in enumerate(tokens)
                     )
-                )
-        # Keep the configured beam width; filter invalid and duplicate completions below.
-        generated = model.generate(
-            **inputs,
-            max_new_tokens=8,
-            num_beams=num_beams,
-            num_return_sequences=num_beams,
-            prefix_allowed_tokens_fn=allowed,
-            logits_processor=processors,
-            early_stopping=True,
-        )
-        ranked = []
-        for row in generated.tolist():
-            codes = row[1 : 1 + catalog.levels]
-            tokens = tuple(tokenizer.convert_ids_to_tokens(codes))
-            if (
-                tokens in valid_sids
-                and tokens not in ranked
-                and all(
-                    token.startswith("<" + chr(97 + i) + "_")
-                    for i, token in enumerate(tokens)
-                )
-                and len(tokens) == catalog.levels
-            ):
-                ranked.append(tokens)
-        records.append(
-            {
-                "query": query,
-                "predictions": ["".join(sid) for sid in ranked],
-                "metrics": metrics(ranked, gains[query]),
-                "candidate_count": candidate_count,
-            }
-        )
+                    and len(tokens) == catalog.levels
+                ):
+                    ranked.append(tokens)
+            records.append(
+                {
+                    "query": query,
+                    "predictions": ["".join(sid) for sid in ranked],
+                    "metrics": metrics(ranked, gains[query]),
+                    "candidate_count": candidate_count,
+                }
+            )
     means = {
         name: sum(row["metrics"][name] for row in records) / len(records)
         for name in records[0]["metrics"]
@@ -250,6 +356,7 @@ def evaluate(
         "metrics": means,
         "protocol": {
             "decoding": decoding,
+            "backend": effective_backend,
             "relevance": relevance,
             "beam": num_beams,
             "category_width": category_width,
@@ -282,6 +389,14 @@ def main():
     p.add_argument("--num-beams", type=int, default=100)
     p.add_argument("--decoding", choices=["guided", "standard"], default="guided")
     p.add_argument("--relevance", choices=["graded", "binary"], default="graded")
+    p.add_argument(
+        "--backend",
+        choices=["fast", "hf"],
+        default="fast",
+        help="Inference backend: 'fast' (GPU-batched exact trie beam search, default) or 'hf' (reference model.generate)",
+    )
+    p.add_argument("--eval-batch", type=int, default=64)
+    p.add_argument("--fp32", action="store_true", help="Disable BF16 autocast in fast CUDA backend")
     p.add_argument("--custom-population", action="store_true")
     args = p.parse_args()
     torch.set_num_threads(4)
@@ -301,6 +416,12 @@ def main():
         decoding=args.decoding,
         relevance=args.relevance,
         constraint_weight=ev["constraint_weight"],
+        lexical_weight=ev.get("lexical_weight", 0.25),
+        max_lexical_features=ev.get("max_lexical_features", 2),
+        max_lexical_df_ratio=ev.get("max_lexical_df_ratio", 0.02),
+        backend=args.backend,
+        eval_batch=args.eval_batch,
+        use_bf16=(False if args.fp32 else None),
     )
 
 
